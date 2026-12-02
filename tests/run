@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+# Each invocation owns a fresh, isolated Compose project and its named volumes.
+project="daily-pass-test-$(date +%s)-$$"
+export MOCK_PORT=0 SERVICE_PORT=0 AUTO_RETRIES=0 RETRY_BASE_SECONDS=60 DAILY_FEE=5.00
+compose() { docker compose -p "$project" "$@"; }
+cleanup() { compose down -v --remove-orphans > /dev/null || true; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+compose up --build --wait --wait-timeout 180
+compose exec -T platform-mock php tests/contract.php
+compose exec -T service php tests/migrations.php
+compose exec -T service php tests/boundaries.php
+compose exec -T service php tests/billing.php
+compose exec -T service php tests/outbox.php
+compose exec -T service php tests/subscriptions.php
+compose exec -T service php tests/integration.php
+# Verify cold process recovery while retaining this test project's volumes.
+compose restart db platform-mock service worker
+compose up --wait --wait-timeout 120
+compose exec -T service php tests/after-restart.php
+compose logs --no-color service worker platform-mock migrate | compose exec -T service php tests/log-hygiene.php

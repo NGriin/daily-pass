@@ -1,0 +1,93 @@
+name: daily-pass
+x-service: &service-base
+  build: ./service
+  environment:
+    APP_SECRET_FILE: /run/daily-pass/framework-secret
+    PGHOST: db
+    CARRIER_URL: http://platform-mock:8080
+    DAILY_FEE: ${DAILY_FEE:-5.00}
+    RETRY_BASE_SECONDS: ${RETRY_BASE_SECONDS:-60}
+    AUTO_RETRIES: ${AUTO_RETRIES:-1}
+  volumes:
+    - credentials:/run/daily-pass:ro
+
+services:
+  credentials:
+    image: alpine:3.22
+    restart: on-failure
+    volumes:
+      - credentials:/run/daily-pass
+    command:
+      - sh
+      - -ec
+      - |
+        umask 077
+        for key in app-id password db-password framework-secret; do
+          file=/run/daily-pass/$$key
+          if [ ! -s "$$file" ]; then
+            head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$$file.tmp"
+            test "$$(wc -c < "$$file.tmp")" -eq 64
+            chmod 0444 "$$file.tmp"
+            mv "$$file.tmp" "$$file"
+          fi
+        done
+  db:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: daily_pass
+      POSTGRES_DB: daily_pass
+      POSTGRES_PASSWORD_FILE: /run/daily-pass/db-password
+    volumes:
+      - credentials:/run/daily-pass:ro
+      - pgdata:/var/lib/postgresql/data
+    depends_on:
+      credentials: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "daily_pass", "-d", "daily_pass"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+  migrate:
+    <<: *service-base
+    command: ["php", "bin/console", "db:migrate"]
+    depends_on:
+      db: {condition: service_healthy}
+  platform-mock:
+    build: ./platform-mock
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${MOCK_PORT:-8091}:8080"
+    volumes:
+      - credentials:/run/daily-pass:ro
+      - mockdata:/data
+    depends_on:
+      credentials: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:8080/health') === false ? 1 : 0);"]
+      interval: 2s
+      timeout: 4s
+      retries: 45
+  service:
+    <<: *service-base
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SERVICE_PORT:-8090}:8080"
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      platform-mock: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:8080/health') === false ? 1 : 0);"]
+      interval: 3s
+      timeout: 4s
+      retries: 45
+  worker:
+    <<: *service-base
+    restart: unless-stopped
+    command: ["php", "bin/console", "worker:run"]
+    depends_on:
+      service: {condition: service_healthy}
+volumes:
+  credentials:
+  pgdata:
+  mockdata:

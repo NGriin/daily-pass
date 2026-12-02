@@ -1,0 +1,11 @@
+.idea/
+.vscode/
+vendor/
+node_modules/
+.env.local
+.env.*.local
+var/cache/
+var/log/
+/service/vendor/
+/service/var/
+.env

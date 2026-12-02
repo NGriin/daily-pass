@@ -1,0 +1,55 @@
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
+
+use DailyPass\Config\BillingConfiguration;
+use DailyPass\Migration\DatabaseMigrator;
+use DailyPass\Service\DailyBillingService;
+use DailyPass\Service\SmsDeliveryService;
+use DailyPass\Service\SubscriptionService;
+use Psr\Container\ContainerInterface;
+use Symfony\Component\Console\Application;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Input\InputInterface;
+use Symfony\Component\Console\Output\OutputInterface;
+
+require dirname(__DIR__).'/vendor/autoload.php';
+
+$app = new Application('Daily Pass');
+$commands = [
+    'db:migrate' => function (ContainerInterface $services): array {
+        // Check the billing configuration before the migration container admits traffic.
+        $services->get(BillingConfiguration::class);
+        return $services->get(DatabaseMigrator::class)->migrate();
+    },
+    'billing:run' => fn (ContainerInterface $services) => $services->get(DailyBillingService::class)->run(),
+    'sms:send' => fn (ContainerInterface $services) => ['sent' => $services->get(SmsDeliveryService::class)->flush()],
+    'worker:run' => function (ContainerInterface $services): never {
+        $subscriptions = $services->get(SubscriptionService::class);
+        $outbox = $services->get(SmsDeliveryService::class);
+        $billing = $services->get(DailyBillingService::class);
+        while (true) {
+            $subscriptions->recover();
+            $outbox->flush();
+            if (getenv('AUTO_RETRIES') !== '0') {
+                $billing->retryDue();
+            }
+            sleep(1);
+        }
+    },
+];
+foreach ($commands as $name => $run) {
+    $cmd = new Command($name);
+    $cmd->setCode(static function (InputInterface $input, OutputInterface $out) use ($run): int {
+        try {
+            $result = $run(require dirname(__DIR__).'/bootstrap.php');
+            $out->writeln(json_encode($result, JSON_THROW_ON_ERROR));
+            return Command::SUCCESS;
+        } catch (Throwable $failure) {
+            $out->writeln('<error>Command failed ('.$failure::class.')</error>');
+            return Command::FAILURE;
+        }
+    });
+    $app->addCommand($cmd);
+}
+$app->run();
